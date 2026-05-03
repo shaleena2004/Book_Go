@@ -1,11 +1,11 @@
 import React from 'react';
-import { View, Text, StyleSheet, ScrollView, TouchableOpacity, TextInput, Alert, Pressable, Image, Modal, Linking } from 'react-native';
+import { View, Text, StyleSheet, ScrollView, TouchableOpacity, TextInput, Alert, Pressable, Image, Modal, Linking, ActivityIndicator } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import MapView, { Marker, Polyline, PROVIDER_GOOGLE } from 'react-native-maps';
 import * as Location from 'expo-location';
 import { useRouter, useFocusEffect, Redirect } from 'expo-router';
 import { useAuth } from '../context/AuthContext';
-import { getBusRoutes, getRevenue, createIncident, getIncidents, updateIncidentStatus, getBusDetails, getUserBookings, getSuppliers, getBuses, getUsers, addTrip, updateBooking } from '../services/api';
+import { getBusRoutes, getRevenue, createIncident, getIncidents, updateIncidentStatus, getBusDetails, getUserBookings, getSuppliers, getBuses, getUsers, addTrip, updateBooking, updateBus, getDriverStats, updateIncident, deleteIncident, addIncident } from '../services/api';
 import { useEffect, useState, useRef } from 'react';
 
 // -------------------------------------------------------------
@@ -83,6 +83,23 @@ const PassengerDashboard = () => {
         }
       ]
     );
+  };
+
+  const triggerPassengerSOS = async () => {
+    try {
+      await createIncident({
+        type: 'sos',
+        severity: 'critical',
+        userId: userId,
+        busNumber: activeBooking?.busNumber,
+        description: `Passenger SOS Alert triggered on route ${activeBooking?.busRoute || 'Unknown'} (Bus: ${activeBooking?.busNumber || 'Unknown'})`,
+        location: userLocation ? { latitude: userLocation.latitude, longitude: userLocation.longitude } : null
+      });
+      Alert.alert('SOS Sent!', 'Emergency responders and admins have been notified of your location.');
+    } catch (err) {
+      console.error('Failed to send passenger SOS:', err);
+      Alert.alert('Error', 'Failed to send SOS alert. Please try again.');
+    }
   };
 
   const handleSearch = (text) => {
@@ -173,7 +190,12 @@ const PassengerDashboard = () => {
               </View>
             </View>
             <View style={pStyles.tripActionsRow}>
-              <TouchableOpacity style={pStyles.emergencyBtn} onLongPress={() => Alert.alert('Emergency', 'Contacting support...')}>
+              <TouchableOpacity 
+                style={pStyles.emergencyBtn} 
+                onLongPress={triggerPassengerSOS} 
+                delayLongPress={3000} 
+                onPress={() => Alert.alert('Hold to trigger', 'Please hold the emergency button for 3 seconds to send an SOS alert with your location.')}
+              >
                 <Ionicons name="shield-checkmark" size={20} color="#fff" />
                 <Text style={pStyles.emergencyText}>EMERGENCY</Text>
               </TouchableOpacity>
@@ -365,12 +387,22 @@ const DriverDashboard = () => {
   const router = useRouter();
   const { userId } = useAuth();
 
+  // Incident Reporting State
+  const [incidentModalVisible, setIncidentModalVisible] = useState(false);
+  const [driverIncidents, setDriverIncidents] = useState([]);
+  const [reportingIncident, setReportingIncident] = useState({ type: 'accident', severity: 'low', description: '' });
+  const [isEditingIncident, setIsEditingIncident] = useState(false);
+  const [editingIncidentId, setEditingIncidentId] = useState(null);
+
+
   // New state for trip selection
   const [activeTrip, setActiveTrip] = useState(null);
   const [allBuses, setAllBuses] = useState([]);
   const [allRoutes, setAllRoutes] = useState([]);
   const [selectedBusId, setSelectedBusId] = useState('');
   const [selectedRouteId, setSelectedRouteId] = useState('');
+  const [submittingIncident, setSubmittingIncident] = useState(false);
+
 
   // Location tracking
   const [userLocation, setUserLocation] = useState(null);
@@ -389,8 +421,9 @@ const DriverDashboard = () => {
           locationWatcher.current = null;
         }
       };
-    }, [])
+    }, [userId])
   );
+
 
   const startLocationTracking = async () => {
     try {
@@ -432,10 +465,107 @@ const DriverDashboard = () => {
       const [bRes, rRes] = await Promise.all([getBuses(), getBusRoutes()]);
       setAllBuses(bRes.data);
       setAllRoutes(rRes.data);
+      
+      const safeUserId = typeof userId === 'object' ? (userId?._id || userId?.id) : userId;
+      if (safeUserId) {
+        const statsRes = await getDriverStats(safeUserId);
+        setDriverIncidents(statsRes.data.incidents || []);
+      }
     } catch (err) {
       console.error('Failed to fetch selection data:', err);
     }
   };
+
+
+  const handleReportIncident = async () => {
+    if (!activeTrip && !isEditingIncident) {
+      Alert.alert('No Active Trip', 'Please start a trip to report an incident.');
+      return;
+    }
+
+    if (!reportingIncident.description || !reportingIncident.description.trim()) {
+      Alert.alert('Incomplete Report', 'Please provide a description of the incident before submitting.');
+      return;
+    }
+
+    setSubmittingIncident(true);
+    try {
+      if (isEditingIncident) {
+        const res = await updateIncident(editingIncidentId, reportingIncident);
+        if (res.data) {
+          setDriverIncidents(prev => prev.map(inc => inc._id === editingIncidentId ? { ...inc, ...reportingIncident } : inc));
+        }
+        Alert.alert('Success', 'Incident report updated.');
+      } else {
+        console.log(">>> [FRONTEND] Submitting new incident for user:", userId);
+        const res = await addIncident({
+          ...reportingIncident,
+          busId: activeTrip.bus._id,
+          supplierId: activeTrip.bus.supplierId?._id || activeTrip.bus.supplierId,
+          userId: userId,
+          date: new Date()
+        });
+        console.log(">>> [FRONTEND] Incident submission response:", res.data);
+        
+        // Optimistic update to UI
+        if (res.data && res.data.data) {
+          setDriverIncidents(prev => [res.data.data, ...prev]);
+        }
+        
+        Alert.alert('Success', 'Incident reported successfully.');
+      }
+
+      setIncidentModalVisible(false);
+      setReportingIncident({ type: 'accident', severity: 'low', description: '' });
+      setIsEditingIncident(false);
+      
+      // Wait a moment for DB consistency then refetch
+      setTimeout(async () => {
+        try {
+          const safeUserId = typeof userId === 'object' ? (userId?._id || userId?.id) : userId;
+          if (!safeUserId) return;
+          
+          const statsRes = await getDriverStats(safeUserId);
+          console.log(`>>> [FRONTEND] Refetched stats for ${safeUserId}. Found ${statsRes.data.incidents?.length} incidents`);
+          
+          // Only update if we actually got incidents back to prevent "disappearing" bug
+          if (statsRes.data && statsRes.data.incidents && statsRes.data.incidents.length > 0) {
+            setDriverIncidents(statsRes.data.incidents);
+          } else {
+            // If refetch is empty but we have an optimistic one, maybe wait longer?
+            console.log(">>> [FRONTEND] Refetch returned empty list, keeping optimistic state for now.");
+          }
+        } catch (e) {
+          console.error(">>> [FRONTEND] Failed to refetch stats:", e);
+        }
+      }, 2000); // Increased delay to 2 seconds
+
+    } catch (err) {
+
+      console.error('Failed to report incident:', err);
+      const errMsg = err.response?.data?.message || 'Failed to submit incident report. Please try again.';
+      Alert.alert('Submission Failed', errMsg);
+    } finally {
+      setSubmittingIncident(false);
+    }
+  };
+
+
+  const deleteDriverIncident = async (id) => {
+    Alert.alert("Delete", "Delete this incident report?", [
+      { text: "Cancel", style: "cancel" },
+      { text: "Delete", style: "destructive", onPress: async () => {
+        try {
+          await deleteIncident(id);
+          const statsRes = await getDriverStats(userId);
+          setDriverIncidents(statsRes.data.incidents || []);
+        } catch (err) {
+          Alert.alert("Error", "Failed to delete incident.");
+        }
+      }}
+    ]);
+  };
+
 
   const startTrip = () => {
     const bus = allBuses.find(b => b._id === selectedBusId);
@@ -622,6 +752,34 @@ const DriverDashboard = () => {
     }
     setBusData(activeTrip.bus);
     setMaintenanceVisible(true);
+  };
+
+  const toggleReminderStatus = async (index) => {
+    if (!busData || !busData.reminders) return;
+    const currentReminders = [...busData.reminders];
+    const reminder = currentReminders[index];
+    
+    const newStatus = reminder.status === 'Completed' ? 'Pending' : 'Completed';
+    currentReminders[index] = { ...reminder, status: newStatus };
+
+    const updatedBus = { ...busData, reminders: currentReminders };
+    setBusData(updatedBus);
+    
+    setActiveTrip(prev => {
+      if (!prev) return null;
+      return { ...prev, bus: updatedBus };
+    });
+
+    try {
+      await updateBus(updatedBus._id, { reminders: currentReminders });
+    } catch (e) {
+      console.error('Failed to update reminder:', e);
+      Alert.alert('Error', 'Failed to update reminder status');
+      currentReminders[index] = { ...reminder, status: reminder.status };
+      const revertedBus = { ...busData, reminders: currentReminders };
+      setBusData(revertedBus);
+      setActiveTrip(prev => prev ? { ...prev, bus: revertedBus } : null);
+    }
   };
 
   return (
@@ -837,6 +995,50 @@ const DriverDashboard = () => {
             </View>
           ))}
         </ScrollView>
+
+        {/* My Incident Reports */}
+        <View style={[styles.sectionHeader, { marginTop: 20 }]}>
+          <Text style={styles.sectionTitle}>My Incident Reports</Text>
+          <TouchableOpacity onPress={() => {
+            setIsEditingIncident(false);
+            setReportingIncident({ type: 'accident', severity: 'low', description: '' });
+            setIncidentModalVisible(true);
+          }}>
+            <Text style={styles.seeAllText}>+ Report New</Text>
+          </TouchableOpacity>
+        </View>
+
+        <View style={{ paddingHorizontal: 20, paddingBottom: 20 }}>
+          {driverIncidents.length > 0 ? (
+            driverIncidents.map((inc) => (
+              <View key={inc._id} style={[styles.verticalCard, { marginBottom: 12 }]}>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ color: '#FFC107', fontSize: 12, fontWeight: 'bold' }}>{inc.type?.toUpperCase()}</Text>
+                    <Text style={{ color: '#fff', fontSize: 14, marginTop: 4 }}>{inc.description}</Text>
+                    <Text style={{ color: '#8690A9', fontSize: 11, marginTop: 4 }}>{new Date(inc.date).toLocaleDateString()} • {inc.severity?.toUpperCase()}</Text>
+                  </View>
+                  <View style={{ flexDirection: 'row', gap: 10 }}>
+                    <TouchableOpacity onPress={() => {
+                      setReportingIncident({ type: inc.type, severity: inc.severity, description: inc.description });
+                      setIsEditingIncident(true);
+                      setEditingIncidentId(inc._id);
+                      setIncidentModalVisible(true);
+                    }}>
+                      <Ionicons name="create-outline" size={18} color="#FFC107" />
+                    </TouchableOpacity>
+                    <TouchableOpacity onPress={() => deleteDriverIncident(inc._id)}>
+                      <Ionicons name="trash-outline" size={18} color="#f14668" />
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              </View>
+            ))
+          ) : (
+            <Text style={{ color: '#8690A9', fontSize: 13, textAlign: 'center', marginTop: 10 }}>No incidents reported by you yet.</Text>
+          )}
+        </View>
+
       </ScrollView>
 
       {/* SOS Modal */}
@@ -1003,16 +1205,38 @@ const DriverDashboard = () => {
               </View>
 
               <Text style={styles.subSectionTitle}>Upcoming Tasks</Text>
-              <View style={styles.reminderCard}>
-                <View style={styles.reminderIconCircle}><Ionicons name="construct" size={20} color="#8690A9" /></View>
-                <View style={{ flex: 1, marginLeft: 15 }}>
-                  <Text style={styles.reminderTitle}>Brake Service</Text>
-                  <Text style={styles.reminderSub}>Scheduled in 1,200 KM</Text>
-                </View>
-                <View style={styles.priorityBadge}><Text style={styles.priorityText}>NORMAL</Text></View>
-              </View>
+              {(busData?.reminders || []).length > 0 ? (
+                busData.reminders.map((reminder, i) => (
+                  <TouchableOpacity
+                    key={i}
+                    style={[styles.reminderCard, { marginBottom: 10, borderColor: reminder.status === 'Completed' ? '#4ade80' : '#232940' }]}
+                    onPress={() => toggleReminderStatus(i)}
+                  >
+                    <View style={styles.reminderIconCircle}>
+                      <Ionicons name={reminder.status === 'Completed' ? "checkmark-circle" : "construct"} size={20} color={reminder.status === 'Completed' ? '#4ade80' : '#8690A9'} />
+                    </View>
+                    <View style={{ flex: 1, marginLeft: 15 }}>
+                      <Text style={styles.reminderTitle}>{reminder.task || 'Task'}</Text>
+                      <Text style={styles.reminderSub}>{reminder.dueDate ? new Date(reminder.dueDate).toLocaleDateString() : 'No date'} {reminder.dueMileage ? `- ${reminder.dueMileage} KM` : ''}</Text>
+                    </View>
+                    <View style={styles.priorityBadge}>
+                      <Text style={styles.priorityText}>{reminder.status.toUpperCase()}</Text>
+                    </View>
+                  </TouchableOpacity>
+                ))
+              ) : (
+                <Text style={{ color: '#8690A9', fontSize: 13, marginTop: 10, textAlign: 'center', marginBottom: 20 }}>No upcoming maintenance tasks.</Text>
+              )}
 
-              <TouchableOpacity style={styles.reportBtnAction}>
+              <TouchableOpacity 
+                style={styles.reportBtnAction}
+                onPress={() => {
+                  setMaintenanceVisible(false);
+                  setIsEditingIncident(false);
+                  setReportingIncident({ type: 'breakdown', severity: 'medium', description: '' });
+                  setIncidentModalVisible(true);
+                }}
+              >
                 <Ionicons name="alert-circle-outline" size={20} color="#fff" />
                 <Text style={styles.reportBtnActionText}>REPORT TECHNICAL ISSUE</Text>
               </TouchableOpacity>
@@ -1020,6 +1244,96 @@ const DriverDashboard = () => {
           </View>
         </View>
       </Modal>
+
+      {/* Incident Reporting Modal */}
+      <Modal visible={incidentModalVisible} transparent animationType="slide">
+        <View style={styles.modalFullOverlay}>
+          <View style={styles.modalFullContent}>
+            <View style={styles.modalHeader}>
+              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                <Ionicons name="alert-circle-outline" size={20} color="#FFC107" style={{ marginRight: 8 }} />
+                <Text style={styles.modalHeaderText}>{isEditingIncident ? 'Edit Incident Report' : 'Submit Incident Report'}</Text>
+              </View>
+              <TouchableOpacity onPress={() => setIncidentModalVisible(false)}>
+                <Ionicons name="close" size={24} color="#fff" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView contentContainerStyle={styles.modalPadding}>
+              <Text style={styles.inputLabel}>Incident Category</Text>
+              <View style={styles.amenitiesGrid}>
+                {[
+                  { id: 'accident', label: 'Accident', icon: 'car-sport' },
+                  { id: 'breakdown', label: 'Breakdown', icon: 'construct' },
+                  { id: 'medical', label: 'Medical', icon: 'medkit' },
+                  { id: 'other', label: 'Other', icon: 'ellipsis-horizontal' },
+                ].map((t) => (
+                  <TouchableOpacity 
+                    key={t.id} 
+                    style={[styles.amenitySquare, reportingIncident.type === t.id && { backgroundColor: '#FFC10720', borderColor: '#FFC107' }]}
+                    onPress={() => setReportingIncident({ ...reportingIncident, type: t.id })}
+                  >
+                    <Ionicons name={t.icon} size={24} color={reportingIncident.type === t.id ? '#FFC107' : '#8690A9'} />
+                    <Text style={[styles.amenitySquareText, reportingIncident.type === t.id && { color: '#FFC107' }]}>{t.label}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              <Text style={styles.inputLabel}>Severity Level</Text>
+              <View style={styles.gridRow}>
+                {[
+                  { id: 'low', label: 'Low', color: '#4ade80' },
+                  { id: 'medium', label: 'Medium', color: '#FFC107' },
+                  { id: 'high', label: 'High', color: '#ff3860' },
+                  { id: 'critical', label: 'Critical', color: '#f14668' },
+                ].map((s) => (
+                  <TouchableOpacity 
+                    key={s.id} 
+                    style={[styles.gridItem, reportingIncident.severity === s.id && { borderColor: s.color, borderWidth: 2 }]}
+                    onPress={() => setReportingIncident({ ...reportingIncident, severity: s.id })}
+                  >
+                    <Text style={[styles.gridLabel, reportingIncident.severity === s.id && { color: s.color }]}>{s.label}</Text>
+                    <View style={[styles.progressBar, { marginTop: 8 }]}>
+                      <View style={[styles.progressFill, { width: '100%', backgroundColor: s.color, opacity: reportingIncident.severity === s.id ? 1 : 0.2 }]} />
+                    </View>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              <Text style={styles.inputLabel}>Detailed Description</Text>
+              <TextInput
+                style={[styles.textInput, { minHeight: 120, backgroundColor: '#1A1D24', padding: 15, borderRadius: 12, color: '#fff', textAlignVertical: 'top' }]}
+                multiline
+                placeholder="Please provide as much detail as possible about the incident..."
+                placeholderTextColor="#8690A9"
+                value={reportingIncident.description}
+                onChangeText={(text) => setReportingIncident({ ...reportingIncident, description: text })}
+              />
+
+              <TouchableOpacity 
+                style={[styles.reportBtnAction, { marginTop: 30, backgroundColor: submittingIncident ? '#444' : '#FFC107' }]}
+                onPress={handleReportIncident}
+                disabled={submittingIncident}
+              >
+                {submittingIncident ? (
+                  <ActivityIndicator size="small" color="#000" />
+                ) : (
+                  <>
+                    <Ionicons name="cloud-upload" size={20} color="#000" />
+                    <Text style={[styles.reportBtnActionText, { color: '#000' }]}>{isEditingIncident ? 'UPDATE REPORT' : 'SUBMIT INCIDENT REPORT'}</Text>
+                  </>
+                )}
+              </TouchableOpacity>
+
+              
+              <TouchableOpacity style={{ padding: 15, alignItems: 'center' }} onPress={() => setIncidentModalVisible(false)}>
+                <Text style={{ color: '#8690A9', fontWeight: 'bold' }}>CANCEL</Text>
+              </TouchableOpacity>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
 
     </View>
   );
@@ -1339,5 +1653,11 @@ const styles = StyleSheet.create({
 
   divider: { height: 1, backgroundColor: '#232940', marginVertical: 4 },
   reportBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingVertical: 14, borderRadius: 12, gap: 10 },
-  reportBtnText: { color: '#000', fontSize: 14, fontWeight: 'bold' }
+  reportBtnText: { color: '#000', fontSize: 14, fontWeight: 'bold' },
+  
+  // Incident Form Extras
+  inputLabel: { color: '#8690A9', fontSize: 13, fontWeight: '600', marginBottom: 12, marginTop: 20, letterSpacing: 0.5 },
+  textInput: { color: '#fff', fontSize: 15, lineHeight: 22 },
+  severityOption: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 8, borderWidth: 1, borderColor: '#232940' },
+  severityOptionText: { color: '#8690A9', fontSize: 11, fontWeight: 'bold' }
 });

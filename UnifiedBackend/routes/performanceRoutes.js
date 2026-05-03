@@ -29,6 +29,8 @@ router.get("/list-all", (req, res, next) => {
   next();
 }, getAllIncidents);
 router.patch("/incidents/:id", require("../controllers/performanceController").updateIncidentStatus);
+router.put("/incidents/:id", require("../controllers/performanceController").updateIncident);
+router.delete("/incidents/:id", require("../controllers/performanceController").deleteIncident);
 
 // Supplier Performance Overview
 router.get("/stats/:id", getSupplierPerformance);

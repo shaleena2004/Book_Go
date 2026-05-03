@@ -75,7 +75,7 @@ exports.addTrip = async (req, res) => {
 // ==============================
 exports.addIncident = async (req, res) => {
   try {
-    const { supplierId, busId, description, type, severity } = req.body;
+    const { supplierId, busId, busNumber, description, type, severity, userId, location } = req.body;
 
     if (!description || !description.trim()) {
       return res.status(400).json({
@@ -83,19 +83,41 @@ exports.addIncident = async (req, res) => {
       });
     }
 
+    let finalBusId = busId;
+    if (!finalBusId && busNumber) {
+      const bus = await Bus.findOne({ busNumber: busNumber });
+      if (bus) finalBusId = bus._id;
+    }
+
+    // Ensure userId is a valid ObjectId
+    let userObjectId = userId;
+    if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+      userObjectId = new mongoose.Types.ObjectId(userId);
+    }
+
     const newIncident = await Incident.create({
       supplierId,
-      busId,
+      busId: finalBusId,
+      userId: userObjectId,
+      location,
       description,
       type: type || 'other',
       severity: severity || 'medium',
       date: new Date()
     });
 
+    console.log(">>> [BACKEND] Incident created successfully:", {
+      id: newIncident._id,
+      userId: newIncident.userId,
+      type: newIncident.type
+    });
+
     res.status(201).json({
       message: "Incident logged successfully",
       data: newIncident
     });
+
+
   } catch (error) {
     res.status(500).json({
       message: "Error logging incident",
@@ -165,6 +187,7 @@ exports.getAllIncidents = async (req, res) => {
     const incidents = await IncidentModel.find({})
       .populate("busId", "busNumber plateNumber")
       .populate("supplierId", "name companyName")
+      .populate("userId", "name phone")
       .sort({ date: -1 });
       
     console.log(`>>> Successfully fetched ${incidents.length} incidents`);
@@ -292,18 +315,93 @@ exports.updateIncidentStatus = async (req, res) => {
 };
 
 // ==============================
+// UPDATE INCIDENT (General)
+// ==============================
+exports.updateIncident = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const updatedData = req.body;
+
+    const incident = await Incident.findByIdAndUpdate(
+      id,
+      updatedData,
+      { new: true, runValidators: true }
+    );
+
+    if (!incident) {
+      return res.status(404).json({ message: 'Incident not found' });
+    }
+
+    res.status(200).json({
+      message: 'Incident updated successfully',
+      data: incident
+    });
+  } catch (error) {
+    res.status(500).json({
+      message: 'Error updating incident',
+      error: error.message
+    });
+  }
+};
+
+// ==============================
+// DELETE INCIDENT
+// ==============================
+exports.deleteIncident = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const incident = await Incident.findByIdAndDelete(id);
+
+    if (!incident) {
+      return res.status(404).json({ message: 'Incident not found' });
+    }
+
+    res.status(200).json({ message: 'Incident deleted successfully' });
+  } catch (error) {
+    res.status(500).json({
+      message: 'Error deleting incident',
+      error: error.message
+    });
+  }
+};
+
+// ==============================
 // GET DRIVER PERFORMANCE
 // ==============================
 exports.getDriverPerformance = async (req, res) => {
   try {
     const { driverId } = req.params;
-    console.log(">>> [BACKEND] Fetching stats for driverId:", driverId);
+    console.log(`>>> [BACKEND] Fetching stats. ID: ${driverId} (Type: ${typeof driverId})`);
     
+    // Ensure driverId is a valid ObjectId for querying
+    let driverObjectId = driverId;
+    if (driverId && mongoose.Types.ObjectId.isValid(driverId)) {
+      driverObjectId = new mongoose.Types.ObjectId(driverId);
+    }
+
     // Find trips by driverId and populate route
-    const trips = await Trip.find({ driverId }).populate('routeId', 'routeName startLocation endLocation');
+    const trips = await Trip.find({ 
+      $or: [{ driverId: driverObjectId }, { driverId: driverId }] 
+    }).populate('routeId', 'routeName startLocation endLocation');
+
     // Also find incidents and feedback where this user was the driver
-    const incidentCount = await Incident.countDocuments({ driverId });
+    // Broad search to cover all possible field naming conventions
+    const incidents = await Incident.find({
+      $or: [
+        { userId: driverObjectId },
+        { userId: driverId },
+        { driverId: driverObjectId },
+        { driverId: driverId }
+      ]
+    }).populate("busId", "busNumber plateNumber");
+
+    console.log(`>>> [BACKEND] Found ${incidents.length} incidents for identifier: ${driverId}`);
+
+
+
+    console.log(`>>> [BACKEND] Found ${incidents.length} incidents for this driver`);
     const feedbacks = await Complaint.find({ driverId });
+
 
     const onTimeTrips = trips.filter(t => t.status === 'ON_TIME').length;
     const lateTrips = trips.filter(t => t.status === 'LATE').length;
@@ -312,7 +410,6 @@ exports.getDriverPerformance = async (req, res) => {
     const onTimePercentage = totalTrips === 0 ? 100 : Math.round((onTimeTrips / totalTrips) * 100);
     
     // Calculate average rating from feedbacks (assuming rating is POSITIVE/NEGATIVE or numeric)
-    // Here we'll just mock a 4.5+ rating based on positive ratio if rating isn't numeric
     const positiveCount = feedbacks.filter(f => f.rating === 'POSITIVE').length;
     const rating = totalTrips === 0 ? 5.0 : Number((4.0 + (positiveCount / (feedbacks.length || 1))).toFixed(1));
 
@@ -320,7 +417,8 @@ exports.getDriverPerformance = async (req, res) => {
       tripCount: totalTrips,
       onTimePercentage: onTimePercentage + '%',
       rating: rating,
-      trips: trips.sort((a,b) => new Date(b.date) - new Date(a.date))
+      trips: trips.sort((a,b) => new Date(b.date) - new Date(a.date)),
+      incidents: incidents.sort((a,b) => new Date(b.date) - new Date(a.date))
     });
   } catch (error) {
     res.status(500).json({ message: "Error fetching driver stats", error: error.message });

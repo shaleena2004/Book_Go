@@ -11,6 +11,16 @@ const incidentSchema = new mongoose.Schema({
         ref: 'Bus'
     },
 
+    userId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User'
+    },
+
+    location: {
+        latitude: Number,
+        longitude: Number
+    },
+
     type: {
         type: String,
         enum: ['accident', 'breakdown', 'sos', 'medical', 'other'],

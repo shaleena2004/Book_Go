@@ -87,6 +87,8 @@ export const addIncident = (data) => api.post('/performance/incident', data);
 export const addFeedback = (data) => api.post('/performance/feedback', data);
 export const getAllFeedback = () => api.get('/performance/feedback');
 export const getDriverStats = (driverId) => api.get(`/performance/driver-stats/${driverId}`);
+export const updateIncident = (id, data) => api.put(`/performance/incidents/${id}`, data);
+export const deleteIncident = (id) => api.delete(`/performance/incidents/${id}`);
 
 // ========================
 // Revenue Allocation
